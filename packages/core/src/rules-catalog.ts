@@ -15,8 +15,10 @@ export interface CatalogSection {
   groups: CatalogGroup[];
 }
 
-export const RULES_BLOCK_BEGIN = "<!-- lens-rules:begin -->";
-export const RULES_BLOCK_END = "<!-- lens-rules:end -->";
+export const RULES_BLOCK_BEGIN = "<!-- code-rules:begin -->";
+export const RULES_BLOCK_END = "<!-- code-rules:end -->";
+/** Markers written by earlier installs, still recognised so an install replaces the old block. */
+const LEGACY_BLOCK_MARKERS: Array<[string, string]> = [["<!-- lens-rules:begin -->", "<!-- lens-rules:end -->"]];
 
 const SECRET_DETECTORS = [
   "aws-access-key", "aws-secret-key", "github-token", "slack-token", "slack-webhook", "stripe-live-key", "google-api-key",
@@ -249,8 +251,8 @@ export function catalogCheckIds(): Set<string> {
 export function renderRulesBlock(): string {
   const lines = [
     RULES_BLOCK_BEGIN,
-    "## Lens Rules (Security, Health, Architecture)",
-    "Lens checks every project for these. Follow them while writing code so nothing has to be fixed afterwards. Managed by `lens rules --install`; edits inside this block are overwritten.",
+    "## Code Rules (Security, Health, Architecture)",
+    "Follow these while writing code so nothing has to be fixed afterwards. Edits inside this block are overwritten.",
   ];
   for (const section of RULES_CATALOG) {
     lines.push("", `### ${section.title}`);
@@ -266,9 +268,12 @@ export function renderRulesBlock(): string {
 /** Replaces the rules block in `existing`, or appends it when there's none. */
 export function withRulesBlock(existing: string): string {
   const block = renderRulesBlock();
-  const start = existing.indexOf(RULES_BLOCK_BEGIN);
-  const end = existing.indexOf(RULES_BLOCK_END);
-  if (start >= 0 && end > start) return existing.slice(0, start) + block + existing.slice(end + RULES_BLOCK_END.length);
+  const markers: Array<[string, string]> = [[RULES_BLOCK_BEGIN, RULES_BLOCK_END], ...LEGACY_BLOCK_MARKERS];
+  for (const [begin, endMarker] of markers) {
+    const start = existing.indexOf(begin);
+    const end = existing.indexOf(endMarker);
+    if (start >= 0 && end > start) return existing.slice(0, start) + block + existing.slice(end + endMarker.length);
+  }
   const separator = existing.length === 0 ? "" : existing.endsWith("\n") ? "\n" : "\n\n";
   return `${existing}${separator}${block}\n`;
 }

@@ -41,4 +41,12 @@ describe("rules catalog", () => {
     expect(refreshed.split(RULES_BLOCK_BEGIN)).toHaveLength(2);
     expect(withRulesBlock("")).toBe(renderRulesBlock() + "\n");
   });
+
+  // Regression: the global block named Lens, so sessions in unrelated projects talked about Lens.
+  it("never names Lens, and replaces a block written under the old lens-rules markers", () => {
+    expect(renderRulesBlock()).not.toMatch(/lens/i);
+    const legacy = "# Mine\n\n<!-- lens-rules:begin -->\n## Lens Rules\n- Old rule.\n<!-- lens-rules:end -->\n\nAfter.\n";
+    const refreshed = withRulesBlock(legacy);
+    expect(refreshed).toBe(`# Mine\n\n${renderRulesBlock()}\n\nAfter.\n`);
+  });
 });
