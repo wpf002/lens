@@ -384,6 +384,13 @@ describe("supply-chain fix text", () => {
     expect(parseGitSource(npm("github:x/d#v1"))).toEqual({ cloneUrl: "https://github.com/x/d.git", ref: "v1", github: "x/d" });
     expect(parseGitSource(npm("gitlab:x/d"))).toEqual({ cloneUrl: "https://gitlab.com/x/d.git", ref: "HEAD", github: undefined });
     expect(parseGitSource(npm("git+ssh://git@github.com/x/d.git#main"))).toMatchObject({ cloneUrl: "https://github.com/x/d.git", ref: "main", github: "x/d" });
+    // The URL comes from the scanned repo; never let it point git at the server's own network.
+    expect(parseGitSource(npm("git+https://127.0.0.1/x/d.git"))).toBeUndefined();
+    expect(parseGitSource(npm("git+https://localhost/x/d.git"))).toBeUndefined();
+    expect(parseGitSource(npm("git+https://api.railway.internal/x/d.git"))).toBeUndefined();
+    expect(parseGitSource(npm("git+https://github.com:8443/x/d.git"))).toBeUndefined();
+    expect(parseGitSource(npm("git+https://user:pw@github.com/x/d.git"))).toBeUndefined();
+    expect(parseGitSource(npm("git+ssh://git@10.0.0.5:x/d.git"))).toBeUndefined();
     expect(parseGitSource(npm("github:x/d#semver:^1"))).toBeUndefined();
     expect(parseGitSource(npm("github:x/d#abc1234"))).toBeUndefined();
     expect(gitPinnedLine(npm("github:x/d#v1"), SHA)).toBe(`"d": "github:x/d#${SHA}"`);

@@ -18,7 +18,7 @@ import path from "node:path";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
-import { authorizeUrl, disconnectGithub, ensureGithubLoaded, finishOAuth, githubAppMode, githubConnected, githubLogin, listGithubRepos, oauthAvailable } from "./github.js";
+import { authorizeUrl, disconnectGithub, ensureGithubLoaded, finishOAuth, githubAppMode, githubConnected, githubLogin, githubSaved, listGithubRepos, oauthAvailable } from "./github.js";
 import { PrBusy, PrLock } from "./pr-lock.js";
 import { cloneOrUpdate, commitFilesAndPush, type ConflictResolver, type PullRequest, createPullRequest, fetchBaseCommit, fixesPatch, listRepos, mergePullRequest, parseRepo, pullRequestFiles, pushFixes, pushPending, pushState, reposDir, syncBeforeFixing, takeDroppedFiles, uncommittedPaths, type PushInfo } from "./cloud.js";
 import { MAX_TEST_REPAIRS, allowAnotherRepair, gateNeedsWork, recordRepairAttempt, repairItems, repairsLeft, saveRepairItems, testWatchStep, type TestGate } from "./ci.js";
@@ -28,6 +28,7 @@ import { FIX_SOURCES, SOURCES, appliedFixIds, applyFixes, discardFixesTouching, 
 import { layoutPrompt, loadLayoutPlan, reopenLayoutArea, usableMoves } from "./layout-plan.js";
 import { EnrichRunner, closeFindingsFixedInCommits, closeFindingsOnChangedCode, followFileMoves, HEALTH_BATCH, markVerifiedSafe, auditPath, auditWithDecisions, saveDecision, loadWontFix, setWontFix, estimateCost, reviewEstimate, reviewPlan, type CostEstimate, fixAllPlan, buildFixPrompt, remediateBudget, remediateLimit, remediationItems, remediationRecord, TEST_REPAIR_ID, checkClaudeAuth, reviewPath, type AuditRecord, type EnrichTask, type ReviewRecord } from "./enrich.js";
 import { TestsBroken } from "./local-tests.js";
+import { LoginLimiter, SessionStore, clientAddress } from "./login-security.js";
 import {
   buildBatches, diffImpact, graphIsStale, isGitRepo, loadGraph, paths, readJson, scanAndSave, EmbeddingIndex, isFileKind,
   type EmbeddingStore, type KnowledgeGraph,
@@ -65,9 +66,23 @@ export function dashboardHtmlPath(): string {
   throw new Error("Dashboard build not found. Run `pnpm build` in the Lens repo.");
 }
 
-const CSP = [
+/**
+ * SHA-256 sources for the inline scripts in `html`. The dashboard is one file with its code inlined,
+ * so the CSP allows exactly those scripts instead of any inline script. Exported for tests.
+ */
+export function inlineScriptHashes(html: string): string[] {
+  const out: string[] = [];
+  for (const m of html.matchAll(/<script\b(?![^>]*\bsrc\s*=)[^>]*>([\s\S]*?)<\/script\s*>/gi)) {
+    // Browsers hash the script text after turning CRLF and CR into LF, so match that.
+    const text = m[1]!.replace(/\r\n?/g, "\n");
+    out.push(`'sha256-${createHash("sha256").update(text, "utf8").digest("base64")}'`);
+  }
+  return [...new Set(out)];
+}
+
+export const cspFor = (html: string): string => [
   "default-src 'none'",
-  "script-src 'self' 'unsafe-inline'",
+  ["script-src 'self'", ...inlineScriptHashes(html)].join(" "),
   "style-src 'self' 'unsafe-inline'",
   "img-src 'self' data: blob:",
   "font-src 'self' data:",
@@ -82,6 +97,7 @@ export async function startServer(opts: ServeOptions): Promise<{ url: string; to
   const token = opts.token ?? randomBytes(24).toString("base64url");
   const tokenBuf = Buffer.from(token);
   const html = await fs.readFile(dashboardHtmlPath(), "utf8");
+  const CSP = cspFor(html);
 
   // Everything tied to the project being shown. Replaced wholesale on /api/project/open.
   interface Project {
@@ -343,10 +359,18 @@ export async function startServer(opts: ServeOptions): Promise<{ url: string; to
     return `${proto}://${host}/github/callback`;
   };
 
-  const authed = (req: http.IncomingMessage) => {
+  // Hosted server with a login: each sign-in gets its own expiring token.
+  const sessions = opts.cloud?.login ? new SessionStore(opts.cloud.workspace, opts.cloud.login) : null;
+  const limiter = new LoginLimiter();
+  const headerToken = (req: http.IncomingMessage) => {
     const h = req.headers["x-lens-token"];
-    const v = Buffer.from(Array.isArray(h) ? h[0] ?? "" : h ?? "");
-    return v.length === tokenBuf.length && timingSafeEqual(v, tokenBuf);
+    return Array.isArray(h) ? h[0] ?? "" : h ?? "";
+  };
+  const authed = async (req: http.IncomingMessage) => {
+    const raw = headerToken(req);
+    const v = Buffer.from(raw);
+    if (v.length === tokenBuf.length && timingSafeEqual(v, tokenBuf)) return true;
+    return sessions ? sessions.valid(raw) : false;
   };
 
   const server = http.createServer(async (req, res) => {
@@ -370,7 +394,9 @@ export async function startServer(opts: ServeOptions): Promise<{ url: string; to
       if (req.method === "GET" && url.pathname === "/api/auth") return send(res, 200, { login: !!opts.cloud });
       if (opts.cloud && req.method === "POST" && url.pathname === "/api/login") {
         const login = opts.cloud.login;
-        if (!login) return send(res, 503, { error: "Login isn't set up. Add LENS_USERNAME and LENS_PASSWORD in Railway." });
+        if (!login || !sessions) return send(res, 503, { error: "Login isn't set up. Add LENS_USERNAME and LENS_PASSWORD in Railway." });
+        const client = clientAddress(req, true);
+        if (!limiter.allowed(client)) return send(res, 429, { error: "Too many wrong passwords. Try again in 15 minutes." });
         let body: { username?: unknown; password?: unknown } = {};
         try {
           body = JSON.parse(await readBody(req, 2_000)) as typeof body;
@@ -382,20 +408,26 @@ export async function startServer(opts: ServeOptions): Promise<{ url: string; to
         const userOk = same(body.username, login.username);
         const passOk = same(body.password, login.password);
         if (!userOk || !passOk) {
+          limiter.fail(client);
           await new Promise((r) => setTimeout(r, 750));
           return send(res, 403, { error: "Wrong username or password." });
         }
-        return send(res, 200, { token });
+        limiter.succeed(client);
+        return send(res, 200, { token: await sessions.create() });
       }
-      if (!authed(req)) {
+      if (!(await authed(req))) {
         // Slows token guessing on a public host.
         if (opts.cloud) await new Promise((r) => setTimeout(r, 750));
         return send(res, 401, { error: "missing or invalid token" });
       }
+      if (sessions && req.method === "POST" && url.pathname === "/api/logout") {
+        await sessions.revoke(headerToken(req));
+        return send(res, 200, { ok: true });
+      }
 
       if (req.method === "GET" && url.pathname === "/api/meta") {
         const { graph } = await getGraph();
-        return send(res, 200, { project: graph.project, hasEmbeddings: !!proj.embeddings, git: proj.git, root: proj.root, canPick: !opts.cloud && process.platform === "darwin", cloud: !!opts.cloud, canPush: !!opts.cloud && githubConnected(), github: opts.cloud ? { available: oauthAvailable() || githubAppMode(), login: githubLogin(), app: githubAppMode() } : undefined, repo: repoName(proj.root), canEnrich: !proj.graphFile, ...(await estimatesFor(proj.root, graph, !proj.graphFile)) });
+        return send(res, 200, { project: graph.project, hasEmbeddings: !!proj.embeddings, git: proj.git, root: proj.root, canPick: !opts.cloud && process.platform === "darwin", cloud: !!opts.cloud, canPush: !!opts.cloud && githubConnected(), github: opts.cloud ? { available: oauthAvailable() || githubAppMode(), login: githubLogin(), app: githubAppMode(), saved: githubSaved() } : undefined, repo: repoName(proj.root), canEnrich: !proj.graphFile, ...(await estimatesFor(proj.root, graph, !proj.graphFile)) });
       }
       if (req.method === "GET" && url.pathname === "/api/graph") {
         const { graph } = await getGraph();
@@ -572,8 +604,7 @@ export async function startServer(opts: ServeOptions): Promise<{ url: string; to
         return send(res, 200, { url: authorizeUrl(callbackUrl(req)) });
       }
       if (opts.cloud && req.method === "POST" && url.pathname === "/api/github/disconnect") {
-        await disconnectGithub();
-        return send(res, 200, { ok: true });
+        return send(res, 200, { ok: true, ...(await disconnectGithub()) });
       }
       if (opts.cloud && req.method === "GET" && url.pathname === "/api/github/repos") {
         try {
