@@ -12,6 +12,7 @@ import { branchNameFor, commitMessage, fixesTouching, pullRequestText, unshipped
 import { brokenCount, testGate, type TestGate } from "./ci.js";
 import { TestsBroken, checkLocalTests } from "./local-tests.js";
 import { lockTargetOf, regenerateLockfile } from "./lockfile.js";
+import { mayRunRepoCode, repoCodeEnv } from "./repo-trust.js";
 
 /**
  * Edits `files` in the working tree until none has conflict markers, keeping what `base` changed
@@ -33,7 +34,7 @@ export function parseRepo(input: string): RepoRef | null {
     /^([\w.-]+)\/([\w.-]+)$/.exec(s);
   if (!m) return null;
   const [, owner, name] = m as unknown as [string, string, string];
-  if (owner.startsWith(".") || name.startsWith(".")) return null;
+  if (/^[.-]/.test(owner) || /^[.-]/.test(name)) return null;
   return { owner, name };
 }
 
@@ -47,14 +48,38 @@ async function authArgs(): Promise<string[]> {
   return ["-c", `http.https://github.com/.extraheader=Authorization: Basic ${basic}`];
 }
 
+/** Git commands that talk to GitHub and need the token. */
+const NETWORK_COMMANDS = new Set(["clone", "fetch", "pull", "push", "ls-remote"]);
+
+/** The git subcommand in `args`, skipping leading `-c key=value` and `-C dir` options. Exported for tests. */
+export function gitSubcommand(args: string[]): string | undefined {
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === "-c" || args[i] === "-C") i++;
+    else if (!args[i]!.startsWith("-")) return args[i];
+  }
+  return undefined;
+}
+
+/**
+ * The options git runs with. The token goes only to commands that reach GitHub, because git
+ * hands `-c` values to hooks in GIT_CONFIG_PARAMETERS, and hooks (installed by husky and the
+ * like) are repo code. For repos the server doesn't trust, hooks are switched off. Exported for tests.
+ */
+export async function gitArgs(cwd: string, args: string[]): Promise<string[]> {
+  const sub = gitSubcommand(args);
+  const auth = sub && NETWORK_COMMANDS.has(sub) ? await authArgs() : [];
+  const hooks = mayRunRepoCode(cwd) ? [] : ["-c", "core.hooksPath=/dev/null"];
+  // HTTP/2 drops large pushes to GitHub ("RPC failed; curl 92"); HTTP/1.1 with a big buffer doesn't.
+  return [...auth, ...hooks, "-c", "http.version=HTTP/1.1", "-c", "http.postBuffer=524288000", ...args];
+}
+
 async function git(cwd: string, args: string[], timeout = 5 * 60_000): Promise<string> {
-  const auth = await authArgs();
+  const argv = await gitArgs(cwd, args);
   return new Promise((resolve, reject) => {
     execFile(
       "git",
-      // HTTP/2 drops large pushes to GitHub ("RPC failed; curl 92"); HTTP/1.1 with a big buffer doesn't.
-      [...auth, "-c", "http.version=HTTP/1.1", "-c", "http.postBuffer=524288000", ...args],
-      { cwd, timeout, maxBuffer: 20_000_000, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } },
+      argv,
+      { cwd, timeout, maxBuffer: 20_000_000, env: repoCodeEnv({ GIT_TERMINAL_PROMPT: "0" }) },
       (err, stdout, stderr) => {
         if (err) return reject(new Error(scrub(stderr.trim() || err.message)));
         resolve(stdout.trim());
@@ -111,7 +136,7 @@ export async function cloneOrUpdate(workspace: string, r: RepoRef): Promise<stri
   const url = `https://github.com/${r.owner}/${r.name}.git`;
   if (!existsSync(path.join(dir, ".git"))) {
     await fs.mkdir(path.dirname(dir), { recursive: true });
-    await git(path.dirname(dir), ["clone", "--depth", "200", "--no-tags", url, r.name]);
+    await git(path.dirname(dir), ["clone", "--depth", "200", "--no-tags", "--", url, r.name]);
     // Lens output stays out of commits Lens makes.
     await fs.appendFile(path.join(dir, ".git", "info", "exclude"), "\n.lens/\n");
     return dir;

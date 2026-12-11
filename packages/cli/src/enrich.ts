@@ -286,10 +286,27 @@ function describeTool(name: string, input: Record<string, unknown>, root: string
 }
 
 const claudeBin = () => process.env.LENS_CLAUDE_BIN || "claude";
-/** The agent doesn't need Lens's own secrets. */
-function childEnv(): NodeJS.ProcessEnv {
-  const { LENS_TOKEN: _t, LENS_PASSWORD: _p, GITHUB_TOKEN: _g, GITHUB_CLIENT_SECRET: _s, ...rest } = process.env;
-  return rest;
+/**
+ * The agent reads untrusted repo content, so it gets none of Lens's own secrets: no GitHub
+ * credentials (the App's private key mints a token for every installed repo) and no login.
+ * Exported for tests.
+ */
+export function childEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(env)) {
+    if (/^(GITHUB_|GH_)/.test(key) || ["LENS_TOKEN", "LENS_PASSWORD", "LENS_USERNAME"].includes(key)) continue;
+    out[key] = value;
+  }
+  return out;
+}
+
+/** Only the Lens commands agents use. The full CLI can write files anywhere and make network requests (probe). */
+export const lensBash = (lens: string) => [`Bash(${lens} query:*)`, `Bash(${lens} apply:*)`];
+
+/** Files on the server the agent never needs: the stored GitHub token, the session key, and other processes' environments. Exported for tests. */
+export function secretDenies(workspace = process.env.LENS_WORKSPACE): string[] {
+  const files = ["//proc/**", ...(workspace ? ["github.json", "session.key"].map((f) => `/${path.join(path.resolve(workspace), f)}`) : [])];
+  return files.flatMap((f) => [`Read(${f})`, `Edit(${f})`]);
 }
 export const LOGIN_HELP = process.env.LENS_WORKSPACE
   ? "Claude isn't configured on this server. Set CLAUDE_CODE_OAUTH_TOKEN (from `claude setup-token`) or ANTHROPIC_API_KEY in Railway's variables, then try again."
@@ -485,6 +502,7 @@ export class EnrichRunner {
       "--no-session-persistence",
       "--max-budget-usd", String(run.budgetUsd ?? job.budgetUsd),
       ...extraArgs,
+      "--disallowedTools", ...secretDenies(),
       "--allowedTools", ...tools,
     ];
     this.push(job, "Starting Claude Code");
@@ -569,7 +587,7 @@ export class EnrichRunner {
       "Create the output file with the Write tool. Bash only runs the Lens CLI; heredocs, cd, and redirects are blocked.",
       "Only write the output file. When the dry-run apply succeeds, stop.",
     ].join("\n");
-    const { code, stderr, resultError, resultText } = await this.runClaude(job, prompt, ["Read", "Grep", "Glob", "Edit(./.lens/intermediate/domain.json)", `Bash(${lens}:*)`], MODEL_ARGS);
+    const { code, stderr, resultError, resultText } = await this.runClaude(job, prompt, ["Read", "Grep", "Glob", "Edit(./.lens/intermediate/domain.json)", ...lensBash(lens)], MODEL_ARGS);
     if (job.state !== "running") return; // cancelled or timed out
 
     const patch = await readJson<unknown>(outPath);
@@ -727,7 +745,7 @@ export class EnrichRunner {
     let outcome: Awaited<ReturnType<EnrichRunner["runClaude"]>>;
     try {
       // Sonnet: one-paragraph summaries don't need the largest model, and it costs far less.
-      outcome = await this.runClaude(job, prompt, ["Read", "Grep", "Glob", "Edit(./.lens/intermediate/enrich-*.json)", `Bash(${lens}:*)`], MODEL_ARGS);
+      outcome = await this.runClaude(job, prompt, ["Read", "Grep", "Glob", "Edit(./.lens/intermediate/enrich-*.json)", ...lensBash(lens)], MODEL_ARGS);
     } finally {
       clearInterval(poll);
     }
@@ -997,7 +1015,7 @@ export class EnrichRunner {
         if (run.onCost) run.onCost(usd);
         else job.costUsd = costBefore + usd;
       };
-      const { code, stderr, resultError, resultText, timedOut } = await this.runClaude(job, prompt, ["Read", "Grep", "Glob", "Edit", "Write"], MODEL_ARGS, ws, { timeoutEndsJob: false, budgetUsd: run.budgetUsd, onCost });
+      const { code, stderr, resultError, resultText, timedOut } = await this.runClaude(job, prompt, ["Read", "Grep", "Glob", "Edit(./**)"], MODEL_ARGS, ws, { timeoutEndsJob: false, budgetUsd: run.budgetUsd, onCost });
       if (items.length) await recordFixCost(job.root, items.every((i) => isRefactorItem(i.id)) ? "refactor" : "batch", { items: items.length, usd: spent });
       if (job.state !== "running") return { data: null };
       if (timedOut) return { data: null, error: resultError, timedOut };
@@ -1077,7 +1095,7 @@ export class EnrichRunner {
         `Project copy (edit files here): ${ws}`,
         `Moves: ${movesPath}`,
       ].join("\n");
-      const { code, stderr, resultError } = await this.runClaude(job, prompt, ["Read", "Grep", "Glob", "Edit", "Write"], MODEL_ARGS, ws);
+      const { code, stderr, resultError } = await this.runClaude(job, prompt, ["Read", "Grep", "Glob", "Edit(./**)"], MODEL_ARGS, ws);
       if (job.state !== "running") return;
       // A run that stopped partway leaves some imports pointing at old paths, so nothing from it is applied.
       if (resultError || code) throw new Error(resultError ?? `Claude Code exited with code ${code}: ${stderr.trim().split("\n").pop() ?? ""}`);
