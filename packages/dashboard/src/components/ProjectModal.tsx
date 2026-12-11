@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { githubConnectUrl, githubDisconnect, githubRepos, listCloudRepos, type GithubRepo } from "../api";
+import { githubConnectUrl, githubDisconnect, githubRepos, listCloudRepos, signOut, type GithubRepo } from "../api";
 import { recentProjects, useStore } from "../store";
 import { IconFolder } from "./icons";
 import { Mascot } from "./Mascot";
@@ -34,10 +34,24 @@ export function ProjectModal() {
       setGhError(e instanceof Error ? e.message : String(e));
     }
   };
+  const [oldSignIn, setOldSignIn] = useState(!!gh?.app && !!gh?.saved);
   const disconnect = async () => {
     await githubDisconnect().catch(() => undefined);
     setGhLogin(null);
     setGhRepos([]);
+  };
+  const removeOldSignIn = async () => {
+    try {
+      const r = await githubDisconnect();
+      setOldSignIn(false);
+      if (!r.revoked) setGhError("Removed the old GitHub sign-in from Lens. GitHub didn't confirm it was cancelled, so revoke Lens under Authorized OAuth Apps in your GitHub settings.");
+    } catch (e) {
+      setGhError(e instanceof Error ? e.message : String(e));
+    }
+  };
+  const leave = async () => {
+    await signOut();
+    useStore.setState({ status: "unauthorized", modal: null });
   };
   const q = typed.trim().toLowerCase();
   const ghShown = ghRepos.filter((r) => r.name !== meta?.repo && (!q || r.name.toLowerCase().includes(q))).slice(0, 8);
@@ -87,6 +101,15 @@ export function ProjectModal() {
                   Connect GitHub
                 </Button>
               )}
+            </div>
+          )}
+
+          {cloud && oldSignIn && (
+            <div className="mb-3 flex items-center justify-between gap-2 rounded-md border border-line px-2.5 py-2">
+              <span className="text-[12px] text-muted">An old GitHub sign-in is still saved. The GitHub App doesn't need it.</span>
+              <Button size="sm" onClick={() => void removeOldSignIn()}>
+                Remove Old Sign-In
+              </Button>
             </div>
           )}
 
@@ -151,6 +174,14 @@ export function ProjectModal() {
                   </li>
                 ))}
               </ul>
+            </div>
+          )}
+
+          {cloud && (
+            <div className="mt-5 flex justify-end">
+              <Button size="sm" onClick={() => void leave()}>
+                Sign Out
+              </Button>
             </div>
           )}
 

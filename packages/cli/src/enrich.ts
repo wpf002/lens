@@ -303,9 +303,9 @@ export function childEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEn
 /** Only the Lens commands agents use. The full CLI can write files anywhere and make network requests (probe). */
 export const lensBash = (lens: string) => [`Bash(${lens} query:*)`, `Bash(${lens} apply:*)`];
 
-/** Files on the server the agent never needs: the stored GitHub token, the session key, and other processes' environments. Exported for tests. */
+/** Files on the server the agent never needs: the stored GitHub token, the session files, and other processes' environments. Exported for tests. */
 export function secretDenies(workspace = process.env.LENS_WORKSPACE): string[] {
-  const files = ["//proc/**", ...(workspace ? ["github.json", "session.key"].map((f) => `/${path.join(path.resolve(workspace), f)}`) : [])];
+  const files = ["//proc/**", ...(workspace ? ["github.json", "session.key", "sessions.json"].map((f) => `/${path.join(path.resolve(workspace), f)}`) : [])];
   return files.flatMap((f) => [`Read(${f})`, `Edit(${f})`]);
 }
 export const LOGIN_HELP = process.env.LENS_WORKSPACE

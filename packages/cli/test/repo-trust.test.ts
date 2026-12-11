@@ -6,7 +6,7 @@ import path from "node:path";
 import { cloudRepoOwner, mayRunRepoCode, repoCodeEnv } from "../src/repo-trust.js";
 import { checkLocalTests } from "../src/local-tests.js";
 import { lockTargetOf, regenerateLockfile } from "../src/lockfile.js";
-import { gitArgs, gitSubcommand, parseRepo } from "../src/cloud.js";
+import { gitCommand, gitSubcommand, parseRepo } from "../src/cloud.js";
 import { childEnv, lensBash, secretDenies } from "../src/enrich.js";
 
 const saved = { ...process.env };
@@ -95,14 +95,18 @@ describe("running repo code on the hosted server", () => {
   it("turns off git hooks for untrusted repos and sends the token only to commands that reach GitHub", async () => {
     process.env.GITHUB_TOKEN = "ghp_test";
     expect(gitSubcommand(["-c", "user.name=x", "-c", "user.email=y", "commit", "-q"])).toBe("commit");
-    const commit = await gitArgs("/data/repos/stranger/app", ["-c", "user.name=x", "commit", "-q", "-m", "m"]);
-    expect(commit.join(" ")).not.toContain("extraheader");
-    const fetch = await gitArgs("/tmp/x", ["fetch", "-q", "origin", "main"]);
-    expect(fetch.join(" ")).toContain("extraheader");
+    const commit = await gitCommand("/data/repos/stranger/app", ["-c", "user.name=x", "commit", "-q", "-m", "m"]);
+    expect(JSON.stringify(commit)).not.toContain("extraheader");
+    const fetch = await gitCommand("/tmp/x", ["fetch", "-q", "origin", "main"]);
+    expect(fetch.env.GIT_CONFIG_KEY_0).toBe("http.https://github.com/.extraheader");
+    expect(fetch.env.GIT_CONFIG_VALUE_0).toContain("Authorization: Basic ");
+    // Never on the command line, where any process on the machine can read it.
+    expect(fetch.argv.join(" ")).not.toContain("extraheader");
+    expect(fetch.argv.join(" ")).not.toContain(Buffer.from("x-access-token:ghp_test").toString("base64"));
     process.env.LENS_WORKSPACE = "/data";
-    expect((await gitArgs("/data/repos/stranger/app", ["commit", "-q"])).join(" ")).toContain("core.hooksPath=/dev/null");
+    expect((await gitCommand("/data/repos/stranger/app", ["commit", "-q"])).argv.join(" ")).toContain("core.hooksPath=/dev/null");
     process.env.LENS_TRUSTED_OWNERS = "stranger";
-    expect((await gitArgs("/data/repos/stranger/app", ["commit", "-q"])).join(" ")).not.toContain("core.hooksPath");
+    expect((await gitCommand("/data/repos/stranger/app", ["commit", "-q"])).argv.join(" ")).not.toContain("core.hooksPath");
   });
 
   it("refuses repo names that git would read as options", () => {

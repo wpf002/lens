@@ -75,9 +75,30 @@ export function parseGitSource(d: DeclaredDependency): GitSource | undefined {
   // A semver range or abbreviated SHA isn't a ref `ls-remote` can look up.
   if (ref.startsWith("semver:") || /^[0-9a-f]{7,39}$/i.test(ref)) return undefined;
   const cloneUrl = toHttps(url.replace(/^git\+/, ""));
-  if (!cloneUrl) return undefined;
+  if (!cloneUrl || !publicGitHost(cloneUrl)) return undefined;
   const gh = /^https:\/\/github\.com\/([\w.-]+)\/([\w.-]+?)(?:\.git)?\/?$/i.exec(cloneUrl);
   return { cloneUrl, ref, github: gh ? `${gh[1]}/${gh[2]}` : undefined };
+}
+
+const PRIVATE_SUFFIX = /\.(?:local|localhost|internal|intranet|lan|home|corp|private|test|invalid|example)\.?$/i;
+
+/**
+ * Whether `url` names a public host Lens may ask about. The URL comes from the scanned repo, and
+ * on the hosted server `git ls-remote` runs inside Railway's network, so a repo could point it at
+ * an internal address (localhost, 10.x, a *.railway.internal service) or knock on other ports.
+ * Exported for tests.
+ */
+export function publicGitHost(url: string): boolean {
+  let u: URL;
+  try {
+    u = new URL(url);
+  } catch {
+    return false;
+  }
+  if (u.protocol !== "https:" || u.username || u.password || u.port) return false;
+  const host = u.hostname.toLowerCase();
+  if (!host.includes(".") || host.startsWith("[") || /^[\d.]+$/.test(host) || /^0x/i.test(host)) return false;
+  return !PRIVATE_SUFFIX.test(host);
 }
 
 /** Public repos answer over HTTPS without keys; ssh and git:// would prompt or are gone. */

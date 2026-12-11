@@ -16,7 +16,7 @@ import {
 import { startServer, dashboardHtmlPath } from "./server.js";
 import { markVerifiedSafe } from "./enrich.js";
 import { ProbeCommandError, askYesNo, runProbeCommand } from "./probe.js";
-import { cloneOrUpdate, parseRepo, reposDir, sessionToken } from "./cloud.js";
+import { cloneOrUpdate, parseRepo, reposDir } from "./cloud.js";
 import { configureGithubApp, loadGithub } from "./github.js";
 import { fileURLToPath } from "node:url";
 
@@ -231,6 +231,8 @@ program
     const login = username && password ? { username, password } : null;
     if (!login) log(pc.yellow("LENS_USERNAME and LENS_PASSWORD aren't set; nobody can sign in."));
     if (password && password.length < 12) fail("LENS_PASSWORD must be at least 12 characters.");
+    // Sign-ins used to share one token made from this key; each sign-in now gets its own (sessions.json).
+    await fs.rm(path.join(workspace, "session.key"), { force: true });
 
     // Cloning and pulling the repo below need GitHub auth loaded first.
     configureGithubApp();
@@ -260,8 +262,7 @@ program
     if (!saved || graphIsStale(saved, root)) await scanAndSave(root);
     await markVerifiedSafe(root);
 
-    const token = login ? await sessionToken(workspace, login) : undefined;
-    const s = await startServer({ root, token, port: Number(process.env.PORT ?? 8080), host: "0.0.0.0", cloud: { workspace, login } });
+    const s = await startServer({ root, port: Number(process.env.PORT ?? 8080), host: "0.0.0.0", cloud: { workspace, login } });
     out(`${pc.bold("Lens")} listening on port ${process.env.PORT ?? 8080}, project ${root}`);
     const stop = async () => {
       await s.close();

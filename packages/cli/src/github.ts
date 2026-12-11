@@ -180,12 +180,46 @@ export async function finishOAuth(code: string, state: string, redirectUri: stri
   console.log(`[github] connected ${describeConnection(stored)}`);
 }
 
-/** Only the Disconnect button removes the saved connection. */
-export async function disconnectGithub(): Promise<void> {
+/** True when a "Connect GitHub" sign-in is saved on disk, even one GitHub App mode leaves unused. */
+export const githubSaved = (): boolean => !!stored || !!rejectedToken;
+
+/**
+ * Asks GitHub to cancel a token this OAuth app issued, so a copy left anywhere stops working.
+ * Needs the app's client ID and secret. Returns false when GitHub didn't confirm.
+ */
+export async function revokeOAuthToken(token: string, fetcher: typeof fetch = fetch): Promise<boolean> {
+  const id = process.env.GITHUB_CLIENT_ID;
+  const secret = process.env.GITHUB_CLIENT_SECRET;
+  if (!id || !secret) return false;
+  try {
+    const res = await fetcher(`https://api.github.com/applications/${encodeURIComponent(id)}/token`, {
+      method: "DELETE",
+      headers: {
+        Authorization: `Basic ${Buffer.from(`${id}:${secret}`).toString("base64")}`,
+        Accept: "application/vnd.github+json",
+        "Content-Type": "application/json",
+        "User-Agent": "lens",
+      },
+      body: JSON.stringify({ access_token: token }),
+      signal: AbortSignal.timeout(GITHUB_API_TIMEOUT_MS),
+    });
+    // 404 means GitHub no longer knows the token, which is the outcome we want.
+    return res.status === 204 || res.status === 404;
+  } catch {
+    return false;
+  }
+}
+
+/** Only the Disconnect button removes the saved connection. It also cancels the token at GitHub where it can. */
+export async function disconnectGithub(): Promise<{ revoked: boolean }> {
+  const tokens = [stored?.token, rejectedToken].filter((t): t is string => !!t);
+  let revoked = tokens.length > 0;
+  for (const t of new Set(tokens)) if (!(await revokeOAuthToken(t))) revoked = false;
   stored = null;
   rejectedToken = null;
   if (file) await fs.rm(file, { force: true });
-  console.log("[github] disconnected");
+  console.log(`[github] disconnected${revoked ? " and cancelled the token at GitHub" : ""}`);
+  return { revoked };
 }
 
 export interface GithubRepo {

@@ -6,7 +6,6 @@
 import { execFile } from "node:child_process";
 import { existsSync, promises as fs } from "node:fs";
 import path from "node:path";
-import { createHmac, randomBytes } from "node:crypto";
 import { githubApi, githubAuthToken, githubConnected, githubIdentity, githubToken, type GitIdentity } from "./github.js";
 import { branchNameFor, commitMessage, fixesTouching, pullRequestText, unshippedFixes, type AppliedFix } from "./commit-text.js";
 import { brokenCount, testGate, type TestGate } from "./ci.js";
@@ -41,11 +40,15 @@ export function parseRepo(input: string): RepoRef | null {
 export const reposDir = (workspace: string) => path.join(workspace, "repos");
 export const repoDir = (workspace: string, r: RepoRef) => path.join(reposDir(workspace), r.owner, r.name);
 
-async function authArgs(): Promise<string[]> {
+/**
+ * The token as git config passed in the environment (GIT_CONFIG_COUNT/KEY/VALUE, git 2.31+),
+ * not as a `-c` argument, so it never shows in the process list or /proc/<pid>/cmdline.
+ */
+async function authEnv(): Promise<Record<string, string>> {
   const t = await githubAuthToken();
-  if (!t) return [];
+  if (!t) return {};
   const basic = Buffer.from(`x-access-token:${t}`).toString("base64");
-  return ["-c", `http.https://github.com/.extraheader=Authorization: Basic ${basic}`];
+  return { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "http.https://github.com/.extraheader", GIT_CONFIG_VALUE_0: `Authorization: Basic ${basic}` };
 }
 
 /** Git commands that talk to GitHub and need the token. */
@@ -61,25 +64,26 @@ export function gitSubcommand(args: string[]): string | undefined {
 }
 
 /**
- * The options git runs with. The token goes only to commands that reach GitHub, because git
- * hands `-c` values to hooks in GIT_CONFIG_PARAMETERS, and hooks (installed by husky and the
- * like) are repo code. For repos the server doesn't trust, hooks are switched off. Exported for tests.
+ * The arguments and environment git runs with. The token goes only to commands that reach
+ * GitHub, because hooks (installed by husky and the like) are repo code and inherit git's
+ * environment. For repos the server doesn't trust, hooks are switched off. Exported for tests.
  */
-export async function gitArgs(cwd: string, args: string[]): Promise<string[]> {
+export async function gitCommand(cwd: string, args: string[]): Promise<{ argv: string[]; env: NodeJS.ProcessEnv }> {
   const sub = gitSubcommand(args);
-  const auth = sub && NETWORK_COMMANDS.has(sub) ? await authArgs() : [];
+  const auth = sub && NETWORK_COMMANDS.has(sub) ? await authEnv() : {};
   const hooks = mayRunRepoCode(cwd) ? [] : ["-c", "core.hooksPath=/dev/null"];
   // HTTP/2 drops large pushes to GitHub ("RPC failed; curl 92"); HTTP/1.1 with a big buffer doesn't.
-  return [...auth, ...hooks, "-c", "http.version=HTTP/1.1", "-c", "http.postBuffer=524288000", ...args];
+  const argv = [...hooks, "-c", "http.version=HTTP/1.1", "-c", "http.postBuffer=524288000", ...args];
+  return { argv, env: repoCodeEnv({ GIT_TERMINAL_PROMPT: "0", ...auth }) };
 }
 
 async function git(cwd: string, args: string[], timeout = 5 * 60_000): Promise<string> {
-  const argv = await gitArgs(cwd, args);
+  const { argv, env } = await gitCommand(cwd, args);
   return new Promise((resolve, reject) => {
     execFile(
       "git",
       argv,
-      { cwd, timeout, maxBuffer: 20_000_000, env: repoCodeEnv({ GIT_TERMINAL_PROMPT: "0" }) },
+      { cwd, timeout, maxBuffer: 20_000_000, env },
       (err, stdout, stderr) => {
         if (err) return reject(new Error(scrub(stderr.trim() || err.message)));
         resolve(stdout.trim());
@@ -822,17 +826,3 @@ export async function fixesPatch(root: string): Promise<string> {
   }
 }
 
-/**
- * Sign-in token that survives restarts and deploys. A random key kept on the
- * volume is mixed with the login, so changing the password signs everyone out.
- */
-export async function sessionToken(workspace: string, login: { username: string; password: string }): Promise<string> {
-  const file = path.join(workspace, "session.key");
-  let key = await fs.readFile(file, "utf8").then((s) => s.trim()).catch(() => "");
-  if (key.length < 32) {
-    key = randomBytes(32).toString("base64url");
-    await fs.mkdir(workspace, { recursive: true });
-    await fs.writeFile(file, key, { mode: 0o600 });
-  }
-  return createHmac("sha256", key).update(`${login.username}\0${login.password}`).digest("base64url");
-}
