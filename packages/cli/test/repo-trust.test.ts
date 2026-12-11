@@ -23,7 +23,8 @@ async function cloudRepo(owner: string): Promise<{ workspace: string; root: stri
   const root = path.join(workspace, "repos", owner, "app");
   const marker = path.join(workspace, "repo-code-ran");
   await fs.mkdir(root, { recursive: true });
-  await fs.writeFile(path.join(root, "package.json"), JSON.stringify({ name: "app", private: true, scripts: { test: `node -e "require('fs').writeFileSync(${JSON.stringify(marker)}, '')"` } }));
+  await fs.writeFile(path.join(root, "package.json"), JSON.stringify({ name: "app", private: true, scripts: { test: "node mark.js" } }));
+  await fs.writeFile(path.join(root, "mark.js"), `require("fs").writeFileSync(${JSON.stringify(marker)}, "");\n`);
   await fs.writeFile(path.join(root, "a.js"), "1\n");
   const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd: root, stdio: "pipe" });
   git("init", "-q");
