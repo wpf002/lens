@@ -255,6 +255,15 @@ function agentInstructions(name: string): string {
 }
 
 /** One-line description of a tool call for the progress feed. */
+/**
+ * An Edit rule pinned to one absolute path. Claude Code reads a leading `//` as the filesystem root.
+ * A `./` rule depends on how Claude Code resolves the working directory, and in the Linux container
+ * it stopped matching writes under the repo.
+ */
+export function editRule(root: string, relativePath: string): string {
+  return `Edit(/${path.resolve(root, relativePath)})`;
+}
+
 const REASON_MAX_CHARS = 400;
 /** Enough of a refused call's input to show its path or command, without dumping file contents. */
 const DENIAL_LOG_CHARS = 300;
@@ -292,7 +301,7 @@ function describeTool(name: string, input: Record<string, unknown>, root: string
       const cmd = String(input.command ?? "");
       if (cmd.includes(" apply ")) return "Checking the domain map against the graph";
       if (cmd.includes(" query ")) return "Tracing calls through the graph";
-      return "Running a Lens command";
+      return cmd.replace(/^"/, "").startsWith(path.join(repoRoot(), "bin", "lens")) ? "Running a Lens command" : "Running a shell command";
     }
     default:
       return name;
@@ -600,7 +609,7 @@ export class EnrichRunner {
       "Create the output file with the Write tool. Bash only runs the Lens CLI; heredocs, cd, and redirects are blocked.",
       "Only write the output file. When the dry-run apply succeeds, stop.",
     ].join("\n");
-    const { code, stderr, resultError, resultText } = await this.runClaude(job, prompt, ["Read", "Grep", "Glob", "Edit(./.lens/intermediate/domain.json)", `Bash(${lens}:*)`], MODEL_ARGS);
+    const { code, stderr, resultError, resultText } = await this.runClaude(job, prompt, ["Read", "Grep", "Glob", editRule(root, ".lens/intermediate/domain.json"), `Bash(${lens}:*)`], MODEL_ARGS);
     if (job.state !== "running") return; // cancelled or timed out
 
     const patch = await readJson<unknown>(outPath);
@@ -687,7 +696,7 @@ export class EnrichRunner {
     ].join("\n");
     // Writes are scoped to the two output files (Claude Code path rules use Edit(...),
     // which covers the Write tool too); no Bash.
-    const tools = ["Read", "Grep", "Glob", `Edit(./${AUDIT_REPORT})`, "Edit(./.lens/intermediate/audit.json)"];
+    const tools = ["Read", "Grep", "Glob", editRule(root, AUDIT_REPORT), editRule(root, ".lens/intermediate/audit.json")];
     const { code, stderr, resultError, resultText } = await this.runClaude(job, prompt, tools, MODEL_ARGS);
     if (job.state !== "running") return false;
 
@@ -758,7 +767,7 @@ export class EnrichRunner {
     let outcome: Awaited<ReturnType<EnrichRunner["runClaude"]>>;
     try {
       // Sonnet: one-paragraph summaries don't need the largest model, and it costs far less.
-      outcome = await this.runClaude(job, prompt, ["Read", "Grep", "Glob", "Edit(./.lens/intermediate/enrich-*.json)", `Bash(${lens}:*)`], MODEL_ARGS);
+      outcome = await this.runClaude(job, prompt, ["Read", "Grep", "Glob", editRule(root, ".lens/intermediate/enrich-*.json"), `Bash(${lens}:*)`], MODEL_ARGS);
     } finally {
       clearInterval(poll);
     }
@@ -863,7 +872,7 @@ export class EnrichRunner {
         budget.record(n, usd);
         job.costUsd = startCost + budget.spent();
       };
-      const tools = ["Read", "Grep", "Glob", `Edit(./.lens/intermediate/review-${n}.json)`];
+      const tools = ["Read", "Grep", "Glob", editRule(root, `.lens/intermediate/review-${n}.json`)];
       const { code, stderr, resultError, resultText } = await this.runClaude(job, prompt, tools, MODEL_ARGS, root, { budgetUsd: cap, onCost });
       budget.release(n);
       if (job.state !== "running") return;
@@ -1067,7 +1076,7 @@ export class EnrichRunner {
       `Plan path: ${outPath}`,
       "Read-only: write the plan file and nothing else.",
     ].join("\n");
-    const tools = ["Read", "Grep", "Glob", "Edit(./.lens/intermediate/layout-plan.json)"];
+    const tools = ["Read", "Grep", "Glob", editRule(root, ".lens/intermediate/layout-plan.json")];
     const { code, stderr, resultError, resultText } = await this.runClaude(job, prompt, tools, MODEL_ARGS);
     if (job.state !== "running") return;
     const raw = (await readJson<unknown>(outPath)) ?? fencedJson(resultText);
@@ -1158,7 +1167,7 @@ export class EnrichRunner {
       "Conflicted files:",
       ...files.map((file) => `- ${file}`),
     ].join("\n");
-    const tools = ["Read", "Grep", "Glob", ...files.map((file) => `Edit(./${file})`), "Bash(git log:*)", "Bash(git show:*)", "Bash(git diff:*)"];
+    const tools = ["Read", "Grep", "Glob", ...files.map((file) => editRule(job.root, file)), "Bash(git log:*)", "Bash(git show:*)", "Bash(git diff:*)"];
     const { code, stderr, resultError } = await this.runClaude(job, prompt, tools, MODEL_ARGS);
     if (job.state !== "running") return;
     if (resultError || code) throw new Error(resultError ?? `Claude Code exited with code ${code}: ${stderr.trim().split("\n").pop() ?? ""}`);

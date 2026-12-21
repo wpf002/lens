@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { EnrichRunner, noBatchReason } from "../src/enrich.js";
+import { EnrichRunner, editRule, noBatchReason } from "../src/enrich.js";
 
 const quietRun = { code: 0, stderr: "", resultText: "", deniedTools: [], rejected: [] };
 
@@ -42,5 +42,13 @@ describe("EnrichRunner.start", () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(job.state).toBe("error");
     expect(job.error).toBe("Claude Code CLI (`claude`) is not installed or not on PATH.");
+  });
+});
+
+// Regression: `Edit(./...)` rules stopped matching writes under the repo in the server container, so every AI run's output was refused.
+describe("editRule", () => {
+  it("pins the rule to the absolute path under the project root", () => {
+    expect(editRule("/data/repos/wpf002/gate_smart", ".lens/intermediate/enrich-*.json")).toBe("Edit(//data/repos/wpf002/gate_smart/.lens/intermediate/enrich-*.json)");
+    expect(editRule("/data/repos/a/b", "src/app.ts")).toBe("Edit(//data/repos/a/b/src/app.ts)");
   });
 });
