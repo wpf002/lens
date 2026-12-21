@@ -467,10 +467,12 @@ export async function startServer(opts: ServeOptions): Promise<{ url: string; to
             : task === "remediate"
               ? await remediateBudget(proj.root, source, checkId) : (await estimatesFor(proj.root, (await getGraph()).graph, true)).enrichEstimates[task as Exclude<EnrichTask, "remediate" | "merge">].limit;
         if (enrich.running) return send(res, 409, { error: "an AI run is already in progress" });
-        const authProblem = await checkClaudeAuth();
-        if (authProblem) return send(res, 412, { error: authProblem });
-        await catchUp(proj);
-        return send(res, 202, enrich.start(task, proj.root, budget, { source, checkId, note, fixNew: task === "review" && opts.fixNew === true, areaId }));
+        const prepare = async () => {
+          const authProblem = await checkClaudeAuth();
+          if (authProblem) throw new Error(authProblem);
+          await catchUp(proj);
+        };
+        return send(res, 202, enrich.start(task, proj.root, budget, { source, checkId, note, fixNew: task === "review" && opts.fixNew === true, areaId, prepare }));
       }
       if (req.method === "POST" && url.pathname === "/api/sync") {
         if (enrich.running) return send(res, 200, { changed: false });

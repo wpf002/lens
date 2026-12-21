@@ -453,17 +453,31 @@ export class EnrichRunner {
     return this.job?.state === "running";
   }
 
-  start(task: EnrichTask, root: string, budgetUsd: number, opts: { source?: FixSource; checkId?: string; note?: string; fixNew?: boolean; areaId?: string; conflicts?: MergeConflicts } = {}): EnrichJob {
+  /**
+   * Starts a run and returns at once. `prepare` (syncing the repo, checking the Claude login) runs
+   * inside the job, so the dashboard shows the run the moment it's clicked.
+   */
+  start(task: EnrichTask, root: string, budgetUsd: number, opts: { source?: FixSource; checkId?: string; note?: string; fixNew?: boolean; areaId?: string; conflicts?: MergeConflicts; prepare?: () => Promise<void> } = {}): EnrichJob {
     if (this.running) throw new Error("an AI run is already in progress");
     const job: EnrichJob = { task, root, state: "running", startedAt: Date.now(), budgetUsd, progress: ["Preparing context"], ...(task === "remediate" ? { source: opts.source ?? "audit", checkId: opts.checkId } : {}) };
     this.job = job;
     console.log(`[ai] start ${task}${job.source ? `/${job.source}` : ""} in ${path.basename(root)}, limit $${budgetUsd}`);
-    (task === "audit" ? this.runAudit(job) : task === "summaries" ? this.runSummaries(job) : task === "review" ? this.runReview(job, !!opts.fixNew) : task === "remediate" ? this.runRemediate(job, opts.source ?? "audit", opts.checkId, opts.note) : task === "architecture" ? (opts.areaId ? this.moveArea(job, opts.areaId) : this.planLayout(job)) : task === "merge" ? this.resolveMerge(job, opts.conflicts) : this.runDomain(job)).catch((e: unknown) => {
+    const work = async () => {
+      if (opts.prepare) await opts.prepare();
+      if (job.state !== "running") return;
+      await this.runTask(job, opts);
+    };
+    work().catch((e: unknown) => {
       // The message alone doesn't say which step failed (a WASM trap reads "memory access out of bounds").
       if (e instanceof Error && e.stack) console.error(`[ai] ${task} failed: ${e.stack}`);
       this.finish(job, "error", e instanceof Error ? e.message : String(e));
     });
     return job;
+  }
+
+  private runTask(job: EnrichJob, opts: { source?: FixSource; checkId?: string; note?: string; fixNew?: boolean; areaId?: string; conflicts?: MergeConflicts }): Promise<void> {
+    const { task } = job;
+    return task === "audit" ? this.runAudit(job) : task === "summaries" ? this.runSummaries(job) : task === "review" ? this.runReview(job, !!opts.fixNew) : task === "remediate" ? this.runRemediate(job, opts.source ?? "audit", opts.checkId, opts.note) : task === "architecture" ? (opts.areaId ? this.moveArea(job, opts.areaId) : this.planLayout(job)) : task === "merge" ? this.resolveMerge(job, opts.conflicts) : this.runDomain(job);
   }
 
   cancel(): void {

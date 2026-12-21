@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { noBatchReason } from "../src/enrich.js";
+import { EnrichRunner, noBatchReason } from "../src/enrich.js";
 
 const quietRun = { code: 0, stderr: "", resultText: "", deniedTools: [], rejected: [] };
 
@@ -24,5 +24,23 @@ describe("noBatchReason", () => {
     expect(noBatchReason({ ...quietRun, resultError: "stopped at the $1.00 safety limit", deniedTools: ["x"] })).toBe("stopped at the $1.00 safety limit");
     expect(noBatchReason({ ...quietRun, code: 1, stderr: "boom\nauth failed" })).toBe("Claude Code exited with code 1: auth failed");
     expect(noBatchReason(quietRun)).toBe("Claude didn't finish any batch");
+  });
+});
+
+// Regression: Run waited on the repo sync and login check before the dashboard saw any job.
+describe("EnrichRunner.start", () => {
+  it("returns a running job before its preparation finishes", () => {
+    const runner = new EnrichRunner();
+    const job = runner.start("summaries", "/nonexistent", 1, { prepare: () => new Promise<void>(() => undefined) });
+    expect(job.state).toBe("running");
+    expect(runner.running).toBe(true);
+  });
+
+  it("ends the job with the preparation's error", async () => {
+    const runner = new EnrichRunner();
+    const job = runner.start("summaries", "/nonexistent", 1, { prepare: () => Promise.reject(new Error("Claude Code CLI (`claude`) is not installed or not on PATH.")) });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(job.state).toBe("error");
+    expect(job.error).toBe("Claude Code CLI (`claude`) is not installed or not on PATH.");
   });
 });
