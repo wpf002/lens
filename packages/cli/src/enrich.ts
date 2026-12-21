@@ -256,6 +256,8 @@ function agentInstructions(name: string): string {
 
 /** One-line description of a tool call for the progress feed. */
 const REASON_MAX_CHARS = 400;
+/** Enough of a refused call's input to show its path or command, without dumping file contents. */
+const DENIAL_LOG_CHARS = 300;
 
 /** Why a summaries run produced no usable batch, from the most specific signal the run left. */
 export function noBatchReason(run: { code: number | null; stderr: string; resultError?: string; resultText: string; deniedTools: string[]; rejected: string[] }): string {
@@ -551,6 +553,7 @@ export class EnrichRunner {
           }
           if (typeof msg.result === "string") resultText = msg.result;
           deniedTools = (msg.permission_denials ?? []).flatMap((d) => (d.tool_name ? [describeTool(d.tool_name, d.tool_input ?? {}, cwd)] : []));
+          for (const d of msg.permission_denials ?? []) console.error(`[ai] refused ${d.tool_name ?? "?"} ${JSON.stringify(d.tool_input ?? {}).slice(0, DENIAL_LOG_CHARS)}`);
           if (msg.is_error || (msg.subtype && msg.subtype !== "success")) {
             resultError = msg.subtype === "error_max_budget_usd" ? `stopped at the $${(run.budgetUsd ?? job.budgetUsd).toFixed(2)} safety limit` : String(msg.result ?? msg.subtype ?? "Claude Code reported an error");
           }
