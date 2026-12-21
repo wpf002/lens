@@ -255,6 +255,18 @@ function agentInstructions(name: string): string {
 }
 
 /** One-line description of a tool call for the progress feed. */
+const REASON_MAX_CHARS = 400;
+
+/** Why a summaries run produced no usable batch, from the most specific signal the run left. */
+export function noBatchReason(run: { code: number | null; stderr: string; resultError?: string; resultText: string; deniedTools: string[]; rejected: string[] }): string {
+  if (run.resultError) return run.resultError;
+  if (run.code) return `Claude Code exited with code ${run.code}: ${run.stderr.trim().split("\n").pop() ?? ""}`;
+  if (run.deniedTools.length) return `Claude Code was refused: ${[...new Set(run.deniedTools)].join("; ")}`.slice(0, REASON_MAX_CHARS);
+  if (run.rejected.length) return `Claude's output was rejected: ${run.rejected[0]}`.slice(0, REASON_MAX_CHARS);
+  const said = run.resultText.trim().split("\n").filter(Boolean).pop();
+  return said ? `Claude didn't finish any batch: ${said}`.slice(0, REASON_MAX_CHARS) : "Claude didn't finish any batch";
+}
+
 function describeTool(name: string, input: Record<string, unknown>, root: string): string {
   const rel = (p: unknown) => (typeof p === "string" ? path.relative(root, p) || p : "");
   switch (name) {
@@ -478,7 +490,7 @@ export class EnrichRunner {
   }
 
   /** Spawn Claude Code, stream its tool calls into the job's progress, resolve on exit. */
-  private async runClaude(job: EnrichJob, prompt: string, tools: string[], extraArgs: string[] = [], cwd = job.root, run: ClaudeRunOptions = {}): Promise<{ code: number | null; stderr: string; resultError?: string; resultText: string; timedOut: boolean }> {
+  private async runClaude(job: EnrichJob, prompt: string, tools: string[], extraArgs: string[] = [], cwd = job.root, run: ClaudeRunOptions = {}): Promise<{ code: number | null; stderr: string; resultError?: string; resultText: string; timedOut: boolean; deniedTools: string[] }> {
     const args = [
       "-p", prompt,
       "--output-format", "stream-json", "--verbose",
@@ -502,6 +514,7 @@ export class EnrichRunner {
     let stderr = "";
     let resultError: string | undefined;
     let resultText = "";
+    let deniedTools: string[] = [];
     child.stdout!.on("data", (c: Buffer) => {
       buf += c.toString("utf8");
       let nl: number;
@@ -509,7 +522,7 @@ export class EnrichRunner {
         const line = buf.slice(0, nl).trim();
         buf = buf.slice(nl + 1);
         if (!line) continue;
-        let msg: { type?: string; subtype?: string; is_error?: boolean; total_cost_usd?: number; result?: string; message?: { content?: Array<{ type: string; name?: string; input?: Record<string, unknown> }> } };
+        let msg: { type?: string; subtype?: string; is_error?: boolean; total_cost_usd?: number; result?: string; permission_denials?: Array<{ tool_name?: string; tool_input?: Record<string, unknown> }>; message?: { content?: Array<{ type: string; name?: string; input?: Record<string, unknown> }> } };
         try {
           msg = JSON.parse(line);
         } catch {
@@ -523,6 +536,7 @@ export class EnrichRunner {
             else job.costUsd = (job.costBase ?? 0) + msg.total_cost_usd;
           }
           if (typeof msg.result === "string") resultText = msg.result;
+          deniedTools = (msg.permission_denials ?? []).flatMap((d) => (d.tool_name ? [describeTool(d.tool_name, d.tool_input ?? {}, cwd)] : []));
           if (msg.is_error || (msg.subtype && msg.subtype !== "success")) {
             resultError = msg.subtype === "error_max_budget_usd" ? `stopped at the $${(run.budgetUsd ?? job.budgetUsd).toFixed(2)} safety limit` : String(msg.result ?? msg.subtype ?? "Claude Code reported an error");
           }
@@ -543,7 +557,7 @@ export class EnrichRunner {
     clearTimeout(timer);
     this.children.delete(child);
     if (timedOut) resultError = `ran past ${timeoutLabel(timeoutMs)}`;
-    return { code, stderr, resultError, resultText, timedOut };
+    return { code, stderr, resultError, resultText, timedOut, deniedTools };
   }
 
   private async runDomain(job: EnrichJob) {
@@ -740,6 +754,7 @@ export class EnrichRunner {
     const meta = (await loadMeta(root)) ?? { version: "lens/1", analyzedAt: fresh.project.analyzedAt, analyzedFiles: fresh.stats.files, layersSource: "heuristic" as const, tourSource: "heuristic" as const };
     let applied = 0;
     const done = new Set<string>();
+    const rejected: string[] = [];
     for (const x of io) {
       const data = await readJson<unknown>(x.output);
       if (!data) continue;
@@ -749,6 +764,7 @@ export class EnrichRunner {
         for (const f of x.b.files) done.add(f.path);
       } catch (e) {
         if (!(e instanceof PatchValidationError)) throw e;
+        rejected.push(`batch ${x.b.index + 1}: ${e.message}`);
       }
     }
     if (applied) {
@@ -762,8 +778,8 @@ export class EnrichRunner {
     progress.batchesDone = applied;
     progress.files = done.size;
     if (job.state !== "running") return; // cancelled or timed out; finished batches are kept
-    const { code, stderr, resultError } = outcome;
-    if (!applied) throw new Error(resultError ?? (code ? `Claude Code exited with code ${code}: ${stderr.trim().split("\n").pop() ?? ""}` : "Claude didn't finish any batch"));
+    const { resultError } = outcome;
+    if (!applied) throw new Error(noBatchReason({ ...outcome, rejected }));
     if (applied < io.length) job.summaries.stoppedEarly = resultError ?? "stopped before the last batch";
     this.finish(job, "done");
   }
