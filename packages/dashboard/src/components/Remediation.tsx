@@ -6,7 +6,7 @@ import { remediateLabel } from "../utils/security";
 import { IconChevronDown, IconChevronRight } from "./icons";
 import { Mascot } from "./Mascot";
 import { checkHitIds, findingItemId, type Severity } from "@lens/core/browser";
-import { useModel } from "../views/hooks";
+import { useElapsed, useModel } from "../views/hooks";
 import { Button, SeverityBadge, Spinner, cx, renderInlineCode } from "./ui";
 
 type Source = RemediationSource;
@@ -537,18 +537,13 @@ export function ProgressBar({ pct, className }: { pct: number | null; className?
 }
 
 export function Elapsed({ since, typicalMs }: { since?: number; typicalMs?: number }) {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    const t = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(t);
-  }, []);
+  const elapsed = useElapsed(since, true);
   if (!since) return null;
-  const sec = Math.max(0, Math.floor((now - since) / 1000));
   const typical = typicalMs ? Math.max(1, Math.round(typicalMs / 60_000)) : null;
   return (
     <span className="flex shrink-0 items-baseline gap-1.5 whitespace-nowrap" title={typical ? "Elapsed, and how long this step usually takes" : "Elapsed"}>
       <span className="font-mono text-[12px] font-medium tabular text-fg">
-        {Math.floor(sec / 60)}:{String(sec % 60).padStart(2, "0")}
+        {elapsed}
       </span>
       {typical && <span className="text-[11px] text-faint">of {typical} min</span>}
     </span>

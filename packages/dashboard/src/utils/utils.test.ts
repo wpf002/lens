@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { formatDuration } from "./format";
+import { formatDuration, formatElapsed } from "./format";
 import { awaitingRemediation, compareIssues, isNewFinding, sumTallies, tallyItems } from "./health";
 import ELK from "elkjs/lib/elk.bundled.js";
 import type { ChecklistItem, ImpactReport, KnowledgeGraph } from "@lens/core/browser";
@@ -364,6 +364,16 @@ describe("formatDuration", () => {
     expect(formatDuration(10_000)).toBe("1 min");
     expect(formatDuration(45 * 60_000)).toBe("45 min");
     expect(formatDuration(125 * 60_000)).toBe("2h 05m");
+  });
+});
+
+describe("formatElapsed", () => {
+  it("adds minutes, then hours, as the run gets longer", () => {
+    expect(formatElapsed(-500)).toBe("0s");
+    expect(formatElapsed(59_999)).toBe("59s");
+    expect(formatElapsed(245_000)).toBe("4m 05s");
+    expect(formatElapsed(3_600_000)).toBe("1h 00m 00s");
+    expect(formatElapsed((271 * 60 + 21) * 1000)).toBe("4h 31m 21s");
   });
 });
 
