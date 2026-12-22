@@ -16,7 +16,7 @@ import {
 import { startServer, dashboardHtmlPath } from "./server.js";
 import { markVerifiedSafe } from "./enrich.js";
 import { ProbeCommandError, askYesNo, runProbeCommand } from "./probe.js";
-import { cloneOrUpdate, parseRepo, reposDir, sessionToken } from "./cloud.js";
+import { clearStaleGitLocks, cloneOrUpdate, parseRepo, reposDir, sessionToken } from "./cloud.js";
 import { configureGithubApp, loadGithub } from "./github.js";
 import { fileURLToPath } from "node:url";
 
@@ -225,6 +225,7 @@ program
   .action(async () => {
     const workspace = path.resolve(process.env.LENS_WORKSPACE ?? "/data");
     await fs.mkdir(reposDir(workspace), { recursive: true });
+    for (const lock of await clearStaleGitLocks(workspace)) log(`removed leftover git lock ${lock}`);
 
     const username = process.env.LENS_USERNAME?.trim() ?? "";
     const password = process.env.LENS_PASSWORD ?? "";
