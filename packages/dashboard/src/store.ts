@@ -533,18 +533,29 @@ export const useStore = create<State>((set, get) => ({
   },
   watchAI() {
     if (aiTimer) return;
+    let failures = 0;
     const tick = async () => {
       let job: EnrichJob;
       try {
         job = await fetchEnrichStatus();
-      } catch {
-        aiTimer = null;
+        failures = 0;
+      } catch (err) {
+        if (err instanceof UnauthorizedError) {
+          aiTimer = null;
+          set({ status: "unauthorized" });
+          return;
+        }
+        // The server is briefly unreachable while it restarts or wakes, so keep asking.
+        aiTimer = setTimeout(() => void tick(), Math.min(AI_POLL_MS * 2 ** failures++, AI_POLL_MAX_MS));
         return;
       }
-      const was = get().enrichJob.state;
-      set({ enrichJob: job });
+      const watched = get().enrichJob;
+      const was = watched.state;
+      // A restarted server has no record of the run it was killed in.
+      const lost = was === "running" && job.state === "idle";
+      set({ enrichJob: lost ? { state: "error", task: watched.task, error: AI_RUN_LOST } : job });
       if (job.state === "running") {
-        aiTimer = setTimeout(() => void tick(), 1500);
+        aiTimer = setTimeout(() => void tick(), AI_POLL_MS);
         return;
       }
       aiTimer = null;
@@ -701,6 +712,9 @@ async function switchedTo(root: string): Promise<void> {
   await useStore.getState().init();
 }
 
+const AI_POLL_MS = 1500;
+const AI_POLL_MAX_MS = 15_000;
+const AI_RUN_LOST = "Lens restarted and stopped this run. Start it again.";
 let aiTimer: ReturnType<typeof setTimeout> | null = null;
 
 /** Re-fetch the graph for the same project, keeping the current view. */

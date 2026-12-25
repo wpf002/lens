@@ -1,6 +1,7 @@
-import { useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useStore } from "../store";
 import { compileFilters, type CompiledFilters } from "../utils/filters";
+import { formatElapsed } from "../utils/format";
 import type { GraphModel } from "../utils/model";
 import type { OverlayInput } from "../utils/overlay";
 import { findingFocus } from "../utils/security";
@@ -9,6 +10,17 @@ export function useModel(): GraphModel {
   const model = useStore((s) => s.model);
   if (!model) throw new Error("Graph not loaded");
   return model;
+}
+
+/** Time since `since` as "4h 31m 21s", ticking every second while `running`. */
+export function useElapsed(since?: number, running?: boolean): string {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!running) return;
+    const t = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, [running]);
+  return since ? formatElapsed(now - since) : "";
 }
 
 export function useCompiledFilters(): CompiledFilters {

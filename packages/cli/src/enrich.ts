@@ -255,6 +255,29 @@ function agentInstructions(name: string): string {
 }
 
 /** One-line description of a tool call for the progress feed. */
+/**
+ * An Edit rule pinned to one absolute path. Claude Code reads a leading `//` as the filesystem root.
+ * A `./` rule depends on how Claude Code resolves the working directory, and in the Linux container
+ * it stopped matching writes under the repo.
+ */
+export function editRule(root: string, relativePath: string): string {
+  return `Edit(/${path.resolve(root, relativePath)})`;
+}
+
+const REASON_MAX_CHARS = 400;
+/** Enough of a refused call's input to show its path or command, without dumping file contents. */
+const DENIAL_LOG_CHARS = 300;
+
+/** Why a summaries run produced no usable batch, from the most specific signal the run left. */
+export function noBatchReason(run: { code: number | null; stderr: string; resultError?: string; resultText: string; deniedTools: string[]; rejected: string[] }): string {
+  if (run.resultError) return run.resultError;
+  if (run.code) return `Claude Code exited with code ${run.code}: ${run.stderr.trim().split("\n").pop() ?? ""}`;
+  if (run.deniedTools.length) return `Claude Code was refused: ${[...new Set(run.deniedTools)].join("; ")}`.slice(0, REASON_MAX_CHARS);
+  if (run.rejected.length) return `Claude's output was rejected: ${run.rejected[0]}`.slice(0, REASON_MAX_CHARS);
+  const said = run.resultText.trim().split("\n").filter(Boolean).pop();
+  return said ? `Claude didn't finish any batch: ${said}`.slice(0, REASON_MAX_CHARS) : "Claude didn't finish any batch";
+}
+
 function describeTool(name: string, input: Record<string, unknown>, root: string): string {
   const rel = (p: unknown) => (typeof p === "string" ? path.relative(root, p) || p : "");
   switch (name) {
@@ -278,7 +301,7 @@ function describeTool(name: string, input: Record<string, unknown>, root: string
       const cmd = String(input.command ?? "");
       if (cmd.includes(" apply ")) return "Checking the domain map against the graph";
       if (cmd.includes(" query ")) return "Tracing calls through the graph";
-      return "Running a Lens command";
+      return cmd.replace(/^"/, "").startsWith(path.join(repoRoot(), "bin", "lens")) ? "Running a Lens command" : "Running a shell command";
     }
     default:
       return name;
@@ -458,17 +481,31 @@ export class EnrichRunner {
     return this.job?.state === "running";
   }
 
-  start(task: EnrichTask, root: string, budgetUsd: number, opts: { source?: FixSource; checkId?: string; note?: string; fixNew?: boolean; areaId?: string; conflicts?: MergeConflicts } = {}): EnrichJob {
+  /**
+   * Starts a run and returns at once. `prepare` (syncing the repo, checking the Claude login) runs
+   * inside the job, so the dashboard shows the run the moment it's clicked.
+   */
+  start(task: EnrichTask, root: string, budgetUsd: number, opts: { source?: FixSource; checkId?: string; note?: string; fixNew?: boolean; areaId?: string; conflicts?: MergeConflicts; prepare?: () => Promise<void> } = {}): EnrichJob {
     if (this.running) throw new Error("an AI run is already in progress");
     const job: EnrichJob = { task, root, state: "running", startedAt: Date.now(), budgetUsd, progress: ["Preparing context"], ...(task === "remediate" ? { source: opts.source ?? "audit", checkId: opts.checkId } : {}) };
     this.job = job;
     console.log(`[ai] start ${task}${job.source ? `/${job.source}` : ""} in ${path.basename(root)}, limit $${budgetUsd}`);
-    (task === "audit" ? this.runAudit(job) : task === "summaries" ? this.runSummaries(job) : task === "review" ? this.runReview(job, !!opts.fixNew) : task === "remediate" ? this.runRemediate(job, opts.source ?? "audit", opts.checkId, opts.note) : task === "architecture" ? (opts.areaId ? this.moveArea(job, opts.areaId) : this.planLayout(job)) : task === "merge" ? this.resolveMerge(job, opts.conflicts) : this.runDomain(job)).catch((e: unknown) => {
+    const work = async () => {
+      if (opts.prepare) await opts.prepare();
+      if (job.state !== "running") return;
+      await this.runTask(job, opts);
+    };
+    work().catch((e: unknown) => {
       // The message alone doesn't say which step failed (a WASM trap reads "memory access out of bounds").
       if (e instanceof Error && e.stack) console.error(`[ai] ${task} failed: ${e.stack}`);
       this.finish(job, "error", e instanceof Error ? e.message : String(e));
     });
     return job;
+  }
+
+  private runTask(job: EnrichJob, opts: { source?: FixSource; checkId?: string; note?: string; fixNew?: boolean; areaId?: string; conflicts?: MergeConflicts }): Promise<void> {
+    const { task } = job;
+    return task === "audit" ? this.runAudit(job) : task === "summaries" ? this.runSummaries(job) : task === "review" ? this.runReview(job, !!opts.fixNew) : task === "remediate" ? this.runRemediate(job, opts.source ?? "audit", opts.checkId, opts.note) : task === "architecture" ? (opts.areaId ? this.moveArea(job, opts.areaId) : this.planLayout(job)) : task === "merge" ? this.resolveMerge(job, opts.conflicts) : this.runDomain(job);
   }
 
   cancel(): void {
@@ -495,7 +532,7 @@ export class EnrichRunner {
   }
 
   /** Spawn Claude Code, stream its tool calls into the job's progress, resolve on exit. */
-  private async runClaude(job: EnrichJob, prompt: string, tools: string[], extraArgs: string[] = [], cwd = job.root, run: ClaudeRunOptions = {}): Promise<{ code: number | null; stderr: string; resultError?: string; resultText: string; timedOut: boolean }> {
+  private async runClaude(job: EnrichJob, prompt: string, tools: string[], extraArgs: string[] = [], cwd = job.root, run: ClaudeRunOptions = {}): Promise<{ code: number | null; stderr: string; resultError?: string; resultText: string; timedOut: boolean; deniedTools: string[] }> {
     const args = [
       "-p", prompt,
       "--output-format", "stream-json", "--verbose",
@@ -520,6 +557,7 @@ export class EnrichRunner {
     let stderr = "";
     let resultError: string | undefined;
     let resultText = "";
+    let deniedTools: string[] = [];
     child.stdout!.on("data", (c: Buffer) => {
       buf += c.toString("utf8");
       let nl: number;
@@ -527,7 +565,7 @@ export class EnrichRunner {
         const line = buf.slice(0, nl).trim();
         buf = buf.slice(nl + 1);
         if (!line) continue;
-        let msg: { type?: string; subtype?: string; is_error?: boolean; total_cost_usd?: number; result?: string; message?: { content?: Array<{ type: string; name?: string; input?: Record<string, unknown> }> } };
+        let msg: { type?: string; subtype?: string; is_error?: boolean; total_cost_usd?: number; result?: string; permission_denials?: Array<{ tool_name?: string; tool_input?: Record<string, unknown> }>; message?: { content?: Array<{ type: string; name?: string; input?: Record<string, unknown> }> } };
         try {
           msg = JSON.parse(line);
         } catch {
@@ -541,6 +579,8 @@ export class EnrichRunner {
             else job.costUsd = (job.costBase ?? 0) + msg.total_cost_usd;
           }
           if (typeof msg.result === "string") resultText = msg.result;
+          deniedTools = (msg.permission_denials ?? []).flatMap((d) => (d.tool_name ? [describeTool(d.tool_name, d.tool_input ?? {}, cwd)] : []));
+          for (const d of msg.permission_denials ?? []) console.error(`[ai] refused ${d.tool_name ?? "?"} ${JSON.stringify(d.tool_input ?? {}).slice(0, DENIAL_LOG_CHARS)}`);
           if (msg.is_error || (msg.subtype && msg.subtype !== "success")) {
             resultError = msg.subtype === "error_max_budget_usd" ? `stopped at the $${(run.budgetUsd ?? job.budgetUsd).toFixed(2)} safety limit` : String(msg.result ?? msg.subtype ?? "Claude Code reported an error");
           }
@@ -561,7 +601,7 @@ export class EnrichRunner {
     clearTimeout(timer);
     this.children.delete(child);
     if (timedOut) resultError = `ran past ${timeoutLabel(timeoutMs)}`;
-    return { code, stderr, resultError, resultText, timedOut };
+    return { code, stderr, resultError, resultText, timedOut, deniedTools };
   }
 
   private async runDomain(job: EnrichJob) {
@@ -587,7 +627,7 @@ export class EnrichRunner {
       "Create the output file with the Write tool. Bash only runs the Lens CLI; heredocs, cd, and redirects are blocked.",
       "Only write the output file. When the dry-run apply succeeds, stop.",
     ].join("\n");
-    const { code, stderr, resultError, resultText } = await this.runClaude(job, prompt, ["Read", "Grep", "Glob", "Edit(./.lens/intermediate/domain.json)", ...lensBash(lens)], MODEL_ARGS);
+    const { code, stderr, resultError, resultText } = await this.runClaude(job, prompt, ["Read", "Grep", "Glob", editRule(root, ".lens/intermediate/domain.json"), ...lensBash(lens)], MODEL_ARGS);
     if (job.state !== "running") return; // cancelled or timed out
 
     const patch = await readJson<unknown>(outPath);
@@ -674,7 +714,7 @@ export class EnrichRunner {
     ].join("\n");
     // Writes are scoped to the two output files (Claude Code path rules use Edit(...),
     // which covers the Write tool too); no Bash.
-    const tools = ["Read", "Grep", "Glob", `Edit(./${AUDIT_REPORT})`, "Edit(./.lens/intermediate/audit.json)"];
+    const tools = ["Read", "Grep", "Glob", editRule(root, AUDIT_REPORT), editRule(root, ".lens/intermediate/audit.json")];
     const { code, stderr, resultError, resultText } = await this.runClaude(job, prompt, tools, MODEL_ARGS);
     if (job.state !== "running") return false;
 
@@ -745,7 +785,7 @@ export class EnrichRunner {
     let outcome: Awaited<ReturnType<EnrichRunner["runClaude"]>>;
     try {
       // Sonnet: one-paragraph summaries don't need the largest model, and it costs far less.
-      outcome = await this.runClaude(job, prompt, ["Read", "Grep", "Glob", "Edit(./.lens/intermediate/enrich-*.json)", ...lensBash(lens)], MODEL_ARGS);
+      outcome = await this.runClaude(job, prompt, ["Read", "Grep", "Glob", editRule(root, ".lens/intermediate/enrich-*.json"), ...lensBash(lens)], MODEL_ARGS);
     } finally {
       clearInterval(poll);
     }
@@ -758,6 +798,7 @@ export class EnrichRunner {
     const meta = (await loadMeta(root)) ?? { version: "lens/1", analyzedAt: fresh.project.analyzedAt, analyzedFiles: fresh.stats.files, layersSource: "heuristic" as const, tourSource: "heuristic" as const };
     let applied = 0;
     const done = new Set<string>();
+    const rejected: string[] = [];
     for (const x of io) {
       const data = await readJson<unknown>(x.output);
       if (!data) continue;
@@ -767,6 +808,7 @@ export class EnrichRunner {
         for (const f of x.b.files) done.add(f.path);
       } catch (e) {
         if (!(e instanceof PatchValidationError)) throw e;
+        rejected.push(`batch ${x.b.index + 1}: ${e.message}`);
       }
     }
     if (applied) {
@@ -780,8 +822,8 @@ export class EnrichRunner {
     progress.batchesDone = applied;
     progress.files = done.size;
     if (job.state !== "running") return; // cancelled or timed out; finished batches are kept
-    const { code, stderr, resultError } = outcome;
-    if (!applied) throw new Error(resultError ?? (code ? `Claude Code exited with code ${code}: ${stderr.trim().split("\n").pop() ?? ""}` : "Claude didn't finish any batch"));
+    const { resultError } = outcome;
+    if (!applied) throw new Error(noBatchReason({ ...outcome, rejected }));
     if (applied < io.length) job.summaries.stoppedEarly = resultError ?? "stopped before the last batch";
     this.finish(job, "done");
   }
@@ -848,7 +890,7 @@ export class EnrichRunner {
         budget.record(n, usd);
         job.costUsd = startCost + budget.spent();
       };
-      const tools = ["Read", "Grep", "Glob", `Edit(./.lens/intermediate/review-${n}.json)`];
+      const tools = ["Read", "Grep", "Glob", editRule(root, `.lens/intermediate/review-${n}.json`)];
       const { code, stderr, resultError, resultText } = await this.runClaude(job, prompt, tools, MODEL_ARGS, root, { budgetUsd: cap, onCost });
       budget.release(n);
       if (job.state !== "running") return;
@@ -1015,7 +1057,7 @@ export class EnrichRunner {
         if (run.onCost) run.onCost(usd);
         else job.costUsd = costBefore + usd;
       };
-      const { code, stderr, resultError, resultText, timedOut } = await this.runClaude(job, prompt, ["Read", "Grep", "Glob", "Edit(./**)"], MODEL_ARGS, ws, { timeoutEndsJob: false, budgetUsd: run.budgetUsd, onCost });
+      const { code, stderr, resultError, resultText, timedOut } = await this.runClaude(job, prompt, ["Read", "Grep", "Glob", editRule(ws, "**")], MODEL_ARGS, ws, { timeoutEndsJob: false, budgetUsd: run.budgetUsd, onCost });
       if (items.length) await recordFixCost(job.root, items.every((i) => isRefactorItem(i.id)) ? "refactor" : "batch", { items: items.length, usd: spent });
       if (job.state !== "running") return { data: null };
       if (timedOut) return { data: null, error: resultError, timedOut };
@@ -1052,7 +1094,7 @@ export class EnrichRunner {
       `Plan path: ${outPath}`,
       "Read-only: write the plan file and nothing else.",
     ].join("\n");
-    const tools = ["Read", "Grep", "Glob", "Edit(./.lens/intermediate/layout-plan.json)"];
+    const tools = ["Read", "Grep", "Glob", editRule(root, ".lens/intermediate/layout-plan.json")];
     const { code, stderr, resultError, resultText } = await this.runClaude(job, prompt, tools, MODEL_ARGS);
     if (job.state !== "running") return;
     const raw = (await readJson<unknown>(outPath)) ?? fencedJson(resultText);
@@ -1095,7 +1137,7 @@ export class EnrichRunner {
         `Project copy (edit files here): ${ws}`,
         `Moves: ${movesPath}`,
       ].join("\n");
-      const { code, stderr, resultError } = await this.runClaude(job, prompt, ["Read", "Grep", "Glob", "Edit(./**)"], MODEL_ARGS, ws);
+      const { code, stderr, resultError } = await this.runClaude(job, prompt, ["Read", "Grep", "Glob", editRule(ws, "**")], MODEL_ARGS, ws);
       if (job.state !== "running") return;
       // A run that stopped partway leaves some imports pointing at old paths, so nothing from it is applied.
       if (resultError || code) throw new Error(resultError ?? `Claude Code exited with code ${code}: ${stderr.trim().split("\n").pop() ?? ""}`);
@@ -1143,7 +1185,7 @@ export class EnrichRunner {
       "Conflicted files:",
       ...files.map((file) => `- ${file}`),
     ].join("\n");
-    const tools = ["Read", "Grep", "Glob", ...files.map((file) => `Edit(./${file})`), "Bash(git log:*)", "Bash(git show:*)", "Bash(git diff:*)"];
+    const tools = ["Read", "Grep", "Glob", ...files.map((file) => editRule(job.root, file)), "Bash(git log:*)", "Bash(git show:*)", "Bash(git diff:*)"];
     const { code, stderr, resultError } = await this.runClaude(job, prompt, tools, MODEL_ARGS);
     if (job.state !== "running") return;
     if (resultError || code) throw new Error(resultError ?? `Claude Code exited with code ${code}: ${stderr.trim().split("\n").pop() ?? ""}`);

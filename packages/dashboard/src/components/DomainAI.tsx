@@ -1,23 +1,11 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { useStore } from "../store";
-import { useModel } from "../views/hooks";
+import { useElapsed, useModel } from "../views/hooks";
 import { costRange } from "../utils/format";
 import { Mascot } from "./Mascot";
 import { Button, Spinner, renderInlineCode } from "./ui";
 
 const usd = (n: number) => `$${n < 0.1 ? n.toFixed(3) : n.toFixed(2)}`;
-
-function useElapsed(since?: number, running?: boolean): string {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    if (!running) return;
-    const t = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(t);
-  }, [running]);
-  if (!since) return "";
-  const s = Math.max(0, Math.round((now - since) / 1000));
-  return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${s % 60}s`;
-}
 
 /** Empty-state panel for the Business view: run the domain analyzer via Claude Code. */
 export function DomainAI() {

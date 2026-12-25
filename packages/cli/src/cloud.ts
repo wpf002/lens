@@ -134,6 +134,33 @@ async function withLensFilesAside<T>(root: string, update: () => Promise<T>): Pr
   }
 }
 
+/**
+ * Delete the lock files git leaves behind when the container stops mid-command; they block every
+ * later fetch and commit in that repo. Only safe at startup, before this server runs git itself.
+ */
+export async function clearStaleGitLocks(workspace: string): Promise<string[]> {
+  const removed: string[] = [];
+  for (const owner of await subfolders(reposDir(workspace))) {
+    for (const repo of await subfolders(owner)) {
+      const gitDir = path.join(repo, ".git");
+      if (!existsSync(gitDir)) continue;
+      const refsDir = path.join(gitDir, "refs");
+      const refs = existsSync(refsDir) ? await fs.readdir(refsDir, { recursive: true }) : [];
+      const names = [...(await fs.readdir(gitDir)), ...refs.map((ref) => path.join("refs", ref))];
+      for (const name of names.filter((n) => n.endsWith(".lock"))) {
+        await fs.rm(path.join(gitDir, name));
+        removed.push(path.relative(reposDir(workspace), path.join(gitDir, name)));
+      }
+    }
+  }
+  return removed;
+}
+
+async function subfolders(dir: string): Promise<string[]> {
+  const entries = await fs.readdir(dir, { withFileTypes: true });
+  return entries.filter((e) => e.isDirectory()).map((e) => path.join(dir, e.name));
+}
+
 /** Clone the repo, or fast-forward it when the working tree is clean. Returns its folder. */
 export async function cloneOrUpdate(workspace: string, r: RepoRef): Promise<string> {
   const dir = repoDir(workspace, r);

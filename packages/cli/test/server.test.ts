@@ -217,7 +217,7 @@ console.log(JSON.stringify({ type: "result", subtype: "success", is_error: false
       expect(tools.some((t) => t.startsWith("Bash"))).toBe(false);
       expect(tools).not.toContain("Write");
       // Claude Code path rules only work as Edit(...); Write(...) rules are refused.
-      expect(tools).toContain("Edit(./SECURITY_AUDIT.md)");
+      expect(tools.filter((t) => /^Edit\(\/\/.+\/SECURITY_AUDIT\.md\)$/.test(t))).toHaveLength(1);
       expect(tools.some((t) => t.startsWith("Write("))).toBe(false);
     } finally {
       delete process.env.LENS_CLAUDE_BIN;
@@ -283,7 +283,7 @@ console.log(JSON.stringify({ type: "result", subtype: "success", is_error: false
       expect(main.summary).toContain("fake analyzer");
       const args = JSON.parse(await fs.readFile(argsLog, "utf8")) as string[];
       expect(args[args.indexOf("--model") + 1]).toBe("sonnet");
-      expect(args).toContain("Edit(./.lens/intermediate/enrich-*.json)");
+      expect(args.filter((a) => /^Edit\(\/\/.+\/\.lens\/intermediate\/enrich-\*\.json\)$/.test(a))).toHaveLength(1);
 
       // Nothing left to do: a second run finishes immediately without calling Claude.
       await fs.rm(argsLog);
@@ -338,7 +338,9 @@ console.log(JSON.stringify({ type: "result", subtype: "success", is_error: false
       expect(rem.healthItems).toBeGreaterThanOrEqual(1);
       const args = JSON.parse(await fs.readFile(argsLog, "utf8")) as string[];
       const tools = args.slice(args.indexOf("--allowedTools") + 1);
-      expect(tools).toEqual(["Read", "Grep", "Glob", "Edit(./.lens/intermediate/review-0.json)"]);
+      expect(tools.slice(0, 3)).toEqual(["Read", "Grep", "Glob"]);
+      expect(tools.slice(3)).toHaveLength(1);
+      expect(tools[3]).toMatch(/^Edit\(\/\/.+\/\.lens\/intermediate\/review-0\.json\)$/);
       // Every file was reviewed, so nothing is pending and a second run finds no new findings.
       const after = JSON.parse((await get(`${base}/api/meta`, auth())).body);
       expect(after.reviewPending.files).toBe(0);

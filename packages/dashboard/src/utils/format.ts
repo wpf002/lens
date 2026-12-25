@@ -75,3 +75,15 @@ export function formatDuration(ms: number): string {
   const min = Math.max(1, Math.round(ms / MINUTE_MS));
   return min < 60 ? `${min} min` : `${Math.floor(min / 60)}h ${String(min % 60).padStart(2, "0")}m`;
 }
+
+const SECOND_MS = 1000;
+/** "21s", "4m 05s", "4h 31m 21s". */
+export function formatElapsed(ms: number): string {
+  const total = Math.max(0, Math.floor(ms / SECOND_MS));
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const seconds = total % 60;
+  if (hours) return `${hours}h ${pad(minutes)}m ${pad(seconds)}s`;
+  return minutes ? `${minutes}m ${pad(seconds)}s` : `${seconds}s`;
+}
