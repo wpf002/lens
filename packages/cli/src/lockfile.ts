@@ -7,6 +7,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { mayRunRepoCode, repoCodeEnv, UNTRUSTED_REASON } from "./repo-trust.js";
 
 const LOCK_TIMEOUT_MS = 180_000;
 const NPM_MANIFEST = "package.json";
@@ -33,7 +34,8 @@ const LOCKERS: Locker[] = [
   },
   {
     file: "pnpm-lock.yaml", manifest: NPM_MANIFEST, command: "pnpm",
-    attempts: () => [{ args: ["install", "--lockfile-only", "--ignore-scripts"] }],
+        // --ignore-scripts doesn't stop a repo's .pnpmfile.cjs from running.
+    attempts: () => [{ args: ["install", "--lockfile-only", "--ignore-scripts", "--ignore-pnpmfile"] }],
   },
   {
     file: "yarn.lock", manifest: NPM_MANIFEST, command: "yarn",
@@ -104,6 +106,8 @@ export function lockTargets(root: string, changedRels: Iterable<string>): LockTa
 
 /** Rewrite one lockfile to match its manifests. Throws with the tool's output on failure. */
 export function regenerateLockfile(root: string, target: LockTarget): void {
+  // Lock tools can run repo code (yarnPath, Python build backends), so they get the same limits as tests.
+  if (!mayRunRepoCode(root)) throw new Error(`couldn't update ${target.lockRel}: ${UNTRUSTED_REASON}`);
   const cwd = path.join(root, path.posix.dirname(target.lockRel));
   const attempts = target.locker.attempts(path.join(root, target.lockRel));
   let lastError = "";
@@ -114,7 +118,7 @@ export function regenerateLockfile(root: string, target: LockTarget): void {
         cwd,
         stdio: "pipe",
         timeout: LOCK_TIMEOUT_MS,
-        env: { ...process.env, COREPACK_ENABLE_DOWNLOAD_PROMPT: "0", CI: "true" },
+        env: repoCodeEnv(),
       });
       return;
     } catch (e) {

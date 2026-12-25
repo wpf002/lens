@@ -10,6 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import { paths, readJson, writeJsonAtomic } from "@lens/core";
 import { errorExcerpt, failedTests } from "./ci.js";
+import { mayRunRepoCode, repoCodeEnv, UNTRUSTED_REASON } from "./repo-trust.js";
 
 const TEST_TIMEOUT_MS = 10 * 60_000;
 const INSTALL_TIMEOUT_MS = 10 * 60_000;
@@ -46,10 +47,11 @@ interface RunOutcome {
 }
 
 /**
- * Tests run the repo's own code, so they get no server secrets: only what a package manager needs.
+ * Tests run the repo's own code, so they get no server secrets in their environment. That alone
+ * doesn't isolate them (they run as the same user), so checkLocalTests also refuses untrusted repos.
  */
 function testEnv(): NodeJS.ProcessEnv {
-  return { PATH: process.env.PATH, HOME: process.env.HOME ?? os.homedir(), CI: "true", NODE_ENV: "test", COREPACK_ENABLE_DOWNLOAD_PROMPT: "0" };
+  return repoCodeEnv({ NODE_ENV: "test" });
 }
 
 function run(cwd: string, argv: string[], timeout: number): Promise<RunOutcome> {
@@ -174,6 +176,7 @@ async function runGate(root: string, argv: string[], baseline: string): Promise<
 export async function checkLocalTests(root: string, baseline = "HEAD"): Promise<LocalTestResult> {
   const changed = baseline === "HEAD" ? await uncommitted(root) : (await git(root, ["diff", "--cached", "--name-only", baseline])).split("\n").filter(Boolean);
   if (!changed.length) return { state: "passed" };
+  if (!mayRunRepoCode(root)) return { state: "skipped", reason: UNTRUSTED_REASON };
   const plan = await testPlan(root, changed);
   if (!plan) return { state: "skipped", reason: "no test script" };
   const installProblem = await ensureInstalled(root, plan);

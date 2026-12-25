@@ -4,6 +4,9 @@ FROM node:22-bookworm-slim
 # gitleaks: projects whose pre-commit hook runs a secret scan refuse commits without it.
 ARG GITLEAKS_VERSION=8.30.1
 ARG GITLEAKS_SHA256=551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+# Claude Code runs with the server's Claude token, so take a known version, not whatever is newest
+# at build time. Bump it on purpose.
+ARG CLAUDE_CODE_VERSION=2.1.341
 RUN apt-get update \
  && apt-get install -y --no-install-recommends git ca-certificates curl \
  && curl -fsSL -o /tmp/gitleaks.tar.gz "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
@@ -13,7 +16,7 @@ RUN apt-get update \
  && apt-get purge -y curl && apt-get autoremove -y \
  && rm -rf /var/lib/apt/lists/* \
  && corepack enable \
- && npm install -g @anthropic-ai/claude-code \
+ && npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
  && npm cache clean --force
 
 WORKDIR /app

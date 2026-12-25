@@ -21,7 +21,7 @@ export interface Meta {
   /** Hosted server: projects are GitHub repos and fixes leave as a pushed branch. */
   cloud?: boolean;
   /** Hosted server: GitHub sign-in state. */
-  github?: { available: boolean; login: string | null; app?: boolean };
+  github?: { available: boolean; login: string | null; app?: boolean; saved?: boolean };
   /** Hosted server can push fix branches. */
   canPush?: boolean;
   /** `owner/name` of the repo being shown (hosted server only). */
@@ -384,8 +384,14 @@ export function githubConnectUrl(): Promise<{ url: string }> {
   return request("/api/github/connect");
 }
 
-export function githubDisconnect(): Promise<{ ok: true }> {
+export function githubDisconnect(): Promise<{ ok: true; revoked: boolean }> {
   return request("/api/github/disconnect", { method: "POST" });
+}
+
+/** Hosted server: end this browser's session, then forget its token. */
+export async function signOut(): Promise<void> {
+  await request("/api/logout", { method: "POST" }).catch(() => undefined);
+  setToken(null);
 }
 
 /** Hosted server: repos the connected GitHub account can read. */

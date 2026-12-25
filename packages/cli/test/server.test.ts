@@ -5,7 +5,8 @@ import path from "node:path";
 import http from "node:http";
 import { execFileSync } from "node:child_process";
 import { loadGraph, paths, saveGraph, scanAndSave, scannerBuild } from "@lens/core";
-import { startServer } from "../src/server.js";
+import { inlineScriptHashes, startServer } from "../src/server.js";
+import { createHash } from "node:crypto";
 
 const FIX = path.resolve(__dirname, "../../core/test/fixtures/vuln-app");
 
@@ -66,6 +67,17 @@ describe("lens serve", () => {
     expect(r.status).toBe(200);
     expect(r.headers["content-security-policy"]).toContain("frame-ancestors 'none'");
     expect(r.body).toContain("<!--LENS_DATA-->");
+  });
+
+  it("allows only the dashboard's own inline scripts, by hash", async () => {
+    const r = await get(`${base}/`);
+    const scriptSrc = String(r.headers["content-security-policy"]).split("; ").find((d) => d.startsWith("script-src "))!;
+    expect(scriptSrc).not.toContain("unsafe-inline");
+    const inline = [...r.body.matchAll(/<script\b(?![^>]*\bsrc\s*=)[^>]*>([\s\S]*?)<\/script\s*>/gi)].map((m) => m[1]!);
+    expect(inline.length).toBeGreaterThan(0);
+    for (const code of inline) expect(scriptSrc).toContain(`'sha256-${createHash("sha256").update(code).digest("base64")}'`);
+    expect(inlineScriptHashes("<script>a</script><script src=x.js></script><script>a</script>")).toEqual([`'sha256-${createHash("sha256").update("a").digest("base64")}'`]);
+    expect(inlineScriptHashes("<script>a\r\nb</script>")).toEqual(inlineScriptHashes("<script>a\nb</script>"));
   });
 
   it("requires the token on every API route", async () => {
